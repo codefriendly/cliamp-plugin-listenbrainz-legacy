@@ -22,7 +22,7 @@
 local p = plugin.register({
     name = "listenbrainz",
     type = "hook",
-    version = "1.0.0",
+    version = "1.0.1",
     description = "Scrobbles the current track to ListenBrainz",
     permissions = { "keymap" },
 })
@@ -32,7 +32,7 @@ local username = p:config("username")
 
 local API_URL = "https://api.listenbrainz.org/1"
 local CLIENT_NAME = "cliamp-listenbrainz"
-local PLUGIN_VERSION = "1.0.0"
+local PLUGIN_VERSION = "1.0.1"
 
 local message_duration = 10
 local queue_timer = nil
@@ -158,15 +158,27 @@ local function auth_headers()
 end
 
 -- Returns body, status. On network errors status is an error string, so
--- always compare with tostring(status) == "200".
+-- always compare with tostring(status) == "200". Wrapped in pcall so a
+-- raised error (e.g. cliamp's 5s hook/http timeout aborting the callback)
+-- can never crash the plugin: it becomes a logged warning instead.
 local function lb_get(path)
     if not enabled() then return nil, "disabled" end
-    return cliamp.http.get(API_URL .. path, { headers = auth_headers() })
+    local ok, body, status = pcall(cliamp.http.get, API_URL .. path, { headers = auth_headers() })
+    if not ok then
+        cliamp.log.warn("http get error: " .. tostring(body))
+        return nil, body
+    end
+    return body, status
 end
 
 local function lb_post(path, body)
     if not enabled() then return nil, "disabled" end
-    return cliamp.http.post(API_URL .. path, { json = body, headers = auth_headers() })
+    local ok, res, status = pcall(cliamp.http.post, API_URL .. path, { json = body, headers = auth_headers() })
+    if not ok then
+        cliamp.log.warn("http post error: " .. tostring(res))
+        return nil, res
+    end
+    return res, status
 end
 
 local function decode(body)
@@ -380,6 +392,8 @@ local function submit_now_playing(artist, title, album, duration_secs)
     if not enabled() then return end
     if not token then return end
     if not artist or not title or artist == "" or title == "" then return end
+    -- Skip while rate limited; the next play event retries after backoff.
+    if backoff_active() then return end
 
     -- return_msid=true gives us the recording_msid for love feedback/pinning.
     local body, status = lb_post("/submit-listens?return_msid=true", {
@@ -403,10 +417,20 @@ end
 local function clear_now_playing()
     if not enabled() then return end
     if not token then return end
+    -- Only clear once per now-playing session: cliamp fires playback.state
+    -- on every change (pause, stop, seek, volume), and each one must not
+    -- re-fire the delete request.
+    if not now_playing_key then return end
+    -- Skip while rate limited so we don't hammer a throttled endpoint.
+    if backoff_active() then return end
+
     -- Only clear if the current playing_now was submitted by this plugin.
     local body, status = lb_post("/playing-now/delete", { client = CLIENT_NAME })
     if tostring(status) == "404" then
         cliamp.log.debug("no playing_now from " .. CLIENT_NAME .. " to clear")
+    elseif tostring(status) == "429" then
+        set_backoff()
+        cliamp.log.warn("playing-now/delete rate limited; backing off")
     elseif tostring(status) ~= "200" then
         cliamp.log.debug("playing-now/delete failed: status=" .. tostring(status))
     end

@@ -279,6 +279,56 @@ fire("playback.state", { status = "playing", artist = "Blur", title = "Song 2",
                          duration = 201, position = 31 })
 expect_http_count(3, "resume resubmits playing_now")
 
+print("== pause dedupe: repeated paused events must not re-fire delete ==")
+reset(function(method, url, opts)
+    if url:find("playing-now/delete", 1, true) then return ok_response() end
+    if url:find("return_msid=true", 1, true) then
+        local body = '{"status":"ok","recording_msid":"msid-abc123"}'
+        json_bodies[body] = decode_json(body)
+        return body, 200
+    end
+    return nil, 500
+end)
+play_track("Blur", "Song 2", "Blur", 201)
+fire("playback.state", { status = "paused", position = 30 })
+fire("playback.state", { status = "paused", position = 31 })
+fire("playback.state", { status = "stopped", position = 32 })
+expect_http_count(2, "only one delete across repeated pause/stop events")
+
+print("== delete 429 sets backoff; subsequent pauses are skipped ==")
+reset(function(method, url, opts)
+    if url:find("return_msid=true", 1, true) then
+        local body = '{"status":"ok","recording_msid":"msid-abc123"}'
+        json_bodies[body] = decode_json(body)
+        return body, 200
+    end
+    return nil, 429
+end)
+play_track("Blur", "Song 2", "Blur", 201)
+fire("playback.state", { status = "paused", position = 30 })
+check(store_data.backoff_until ~= nil, "delete 429 schedules backoff")
+fire("playback.state", { status = "playing", artist = "Blur", title = "Song 2",
+                         duration = 201, position = 31 })
+expect_http_count(2, "playing_now submission also skipped during backoff")
+
+print("== raised http errors must not crash the handler ==")
+reset(function(method, url, opts)
+    if url:find("return_msid=true", 1, true) then
+        local body = '{"status":"ok","recording_msid":"msid-abc123"}'
+        json_bodies[body] = decode_json(body)
+        return body, 200
+    end
+    error("context deadline exceeded")  -- simulate cliamp's hook-timeout abort
+end)
+play_track("Blur", "Song 2", "Blur", 201)
+fire("playback.state", { status = "paused", position = 30 })
+check(true, "handler survived a raised http error (pcall caught it)")
+-- plugin still functional afterwards: clear backoff, resume, playing_now resubmits
+store_data.backoff_until = 0
+fire("playback.state", { status = "playing", artist = "Blur", title = "Song 2",
+                         duration = 201, position = 31 })
+expect_http_count(3, "plugin keeps working after the raised error")
+
 print("== scrobble ==")
 reset(function(method, url, opts)
     if url:find("listen-count", 1, true) then
