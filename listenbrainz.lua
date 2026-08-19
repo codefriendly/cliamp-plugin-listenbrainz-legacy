@@ -22,9 +22,9 @@
 local p = plugin.register({
     name = "listenbrainz",
     type = "hook",
-    version = "1.0.3",
+    version = "1.0.4",
     description = "Scrobbles the current track to ListenBrainz",
-    permissions = { "keymap" },
+    permissions = { "keymap", "exec" },
 })
 
 local token = p:config("token")
@@ -32,7 +32,7 @@ local username = p:config("username")
 
 local API_URL = "https://api.listenbrainz.org/1"
 local CLIENT_NAME = "cliamp-listenbrainz"
-local PLUGIN_VERSION = "1.0.3"
+local PLUGIN_VERSION = "1.0.4"
 
 local message_duration = 10
 
@@ -175,6 +175,95 @@ local function lb_post(path, body)
     return res, status
 end
 
+-----------------------------------------------------------------------------
+-- Async HTTP via cliamp.exec + curl
+--
+-- Event hooks and the background flush run under cliamp's 5s per-callback
+-- deadline, and gopher-lua only checks that deadline BETWEEN bytecode
+-- instructions — after a blocking cliamp.http call returns. A slow API
+-- (ListenBrainz has been serving multi-second responses for months) can
+-- therefore abort ANY hook that blocks on the network, no matter how well
+-- the error would be handled if it returned.
+--
+-- The fix: run HTTP in a child process via cliamp.exec. exec.run returns
+-- immediately (no VM blocking), and its on_exit/on_stdout callbacks are NOT
+-- subject to the 5s deadline, so the plugin can parse responses and update
+-- state with unbounded time. curl bounds each request with --max-time.
+-----------------------------------------------------------------------------
+
+local exec_ready = nil  -- nil = untested, true = curl usable, false = degraded
+
+local function exec_run_curl(args, on_done)
+    if exec_ready == false then
+        on_done(nil, "exec unavailable")
+        return
+    end
+
+    local lines = {}
+    local handle, err = cliamp.exec.run("curl", args, {
+        on_stdout = function(line)
+            table.insert(lines, line)
+        end,
+        on_stderr = function(line)
+            cliamp.log.debug("curl stderr: " .. tostring(line))
+        end,
+        on_exit = function(code)
+            local body = table.concat(lines, "\n")
+            if code == 0 then
+                -- The -w marker gives us the HTTP status appended to the body.
+                local marker = body:match("\n__LBSTATUS__(%d+)%s*$")
+                if marker then
+                    body = body:gsub("\n__LBSTATUS__%d+%s*$", "")
+                    on_done(body, tonumber(marker))
+                else
+                    on_done(body, 200)
+                end
+            else
+                on_done(nil, "curl_error_" .. tostring(code))
+            end
+        end,
+        timeout = 20,
+    })
+
+    if not handle then
+        exec_ready = false
+        cliamp.log.error("listenbrainz: curl unavailable via cliamp.exec ("
+            .. tostring(err)
+            .. ") — add 'curl' to [plugins] allowed_binaries in config.toml "
+            .. "and restart; scrobbles will buffer until then")
+        on_done(nil, "exec unavailable")
+    end
+end
+
+-- Async GET. on_done(body, status); status is a number or an error string.
+local function http_get_async(path, on_done)
+    if not enabled() then on_done(nil, "disabled") return end
+    exec_run_curl({
+        "-sS",
+        "--max-time", "15",
+        "--max-filesize", "1048576",
+        "-w", "\\n__LBSTATUS__%{http_code}",
+        "-H", "Authorization: Token " .. (token or ""),
+        API_URL .. path,
+    }, on_done)
+end
+
+-- Async POST (JSON body). on_done(body, status).
+local function http_post_async(path, body, on_done)
+    if not enabled() then on_done(nil, "disabled") return end
+    exec_run_curl({
+        "-sS",
+        "--max-time", "15",
+        "--max-filesize", "1048576",
+        "-w", "\\n__LBSTATUS__%{http_code}",
+        "-X", "POST",
+        "-H", "Content-Type: application/json",
+        "-H", "Authorization: Token " .. (token or ""),
+        "-d", cliamp.json.encode(body),
+        API_URL .. path,
+    }, on_done)
+end
+
 local function decode(body)
     if not body or body == "" then return nil end
     local ok, data = pcall(cliamp.json.decode, body)
@@ -252,35 +341,6 @@ end
 -- Submission
 -----------------------------------------------------------------------------
 
--- Submit a batch of listens as listen_type "single".
--- Returns true on success, "rate_limited", or false.
-local function submit_listens(payload)
-    local body, status = lb_post("/submit-listens", {
-        listen_type = "single",
-        payload = payload,
-    })
-
-    if tostring(status) == "200" then
-        cliamp.store.set("backoff_attempts", 0)
-        return true
-    end
-
-    if tostring(status) == "429" then
-        set_backoff()
-        cliamp.log.warn("ListenBrainz rate limited (429); backing off")
-        return "rate_limited"
-    end
-
-    if tostring(status) == "401" then
-        cliamp.log.error("ListenBrainz rejected the token (401). Check token in [plugins.listenbrainz]")
-        return false
-    end
-
-    cliamp.log.warn("ListenBrainz submit failed: status=" .. tostring(status)
-        .. " body=" .. tostring(body))
-    return false
-end
-
 -- Queue a listen for the background flush. Never performs HTTP, so event
 -- hooks can't hit cliamp's 5s callback deadline. `played_secs` is how long
 -- the track has been playing, so the timestamp points at the actual start.
@@ -329,28 +389,31 @@ local function set_clear_intent()
     cliamp.store.set("pending_clear_now_playing", true)
 end
 
--- Secondary stats message with the account's total listen count. Best-effort:
--- runs inside the flush worker, so a failure only loses the message.
+-- Send one batch of queued scrobbles (async). on_done() fires when the
+-- cycle is complete; failures stay queued and back off.
 local function fetch_stats_message()
     if not username or username == "" then return end
-    local body, status = lb_get("/user/" .. urlencode(username) .. "/listen-count")
-    local total = "?"
-    if tostring(status) == "200" then
-        local data = decode(body)
-        if data and data.payload and data.payload.count then
-            total = format_number(data.payload.count)
+    http_get_async("/user/" .. urlencode(username) .. "/listen-count", function(body, status)
+        local total = "?"
+        if tostring(status) == "200" then
+            local data = decode(body)
+            if data and data.payload and data.payload.count then
+                total = format_number(data.payload.count)
+            end
         end
-    end
-    lb_message(
-        "[Total: " .. total .. " | Session: " .. format_number(session_scrobbles) .. "]",
-        message_duration
-    )
+        lb_message(
+            "[Total: " .. total .. " | Session: " .. format_number(session_scrobbles) .. "]",
+            message_duration
+        )
+    end)
 end
 
--- Send one batch of queued scrobbles. Returns true / "rate_limited" / "failed".
-local function flush_scrobbles()
+-----------------------------------------------------------------------------
+
+
+local function flush_scrobbles(on_done)
     local pending = queue_get()
-    if #pending == 0 then return true end
+    if #pending == 0 then on_done() return end
 
     -- Send at most 20 listens per request.
     local batch = {}
@@ -359,77 +422,77 @@ local function flush_scrobbles()
         table.insert(batch, pending[i])
     end
 
-    local result = submit_listens(batch)
-    if result ~= true then return result end
+    http_post_async("/submit-listens", {
+        listen_type = "single",
+        payload = batch,
+    }, function(body, status)
+        local s = tostring(status)
+        if s == "200" then
+            cliamp.store.set("backoff_attempts", 0)
+            for i = 1, n do
+                table.remove(pending, 1)
+            end
+            queue_set(pending)
 
-    for i = 1, n do
-        table.remove(pending, 1)
-    end
-    queue_set(pending)
-
-    if n == 1 then
-        local tm = batch[1].track_metadata
-        session_scrobbles = session_scrobbles + 1
-        local c = count_listen(tm.artist_name, tm.track_name)
-        lb_message(
-            "Scrobble Sent: " .. tm.artist_name .. " - " .. tm.track_name
-            .. " [Listen #" .. format_number(c) .. (c == 1 and " listen" or " listens") .. "]",
-            message_duration
-        )
-    else
-        for i = 1, n do
-            local tm = batch[i].track_metadata
-            session_scrobbles = session_scrobbles + 1
-            count_listen(tm.artist_name, tm.track_name)
+            if n == 1 then
+                local tm = batch[1].track_metadata
+                session_scrobbles = session_scrobbles + 1
+                local c = count_listen(tm.artist_name, tm.track_name)
+                lb_message(
+                    "Scrobble Sent: " .. tm.artist_name .. " - " .. tm.track_name
+                    .. " [Listen #" .. format_number(c) .. (c == 1 and " listen" or " listens") .. "]",
+                    message_duration
+                )
+            else
+                for i = 1, n do
+                    local tm = batch[i].track_metadata
+                    session_scrobbles = session_scrobbles + 1
+                    count_listen(tm.artist_name, tm.track_name)
+                end
+                lb_message(n .. " scrobbles sent to ListenBrainz", message_duration)
+            end
+            fetch_stats_message()
+            on_done()
+        elseif s == "429" then
+            set_backoff()
+            cliamp.log.warn("ListenBrainz rate limited (429); backing off")
+            on_done()
+        elseif s == "401" then
+            cliamp.log.error("ListenBrainz rejected the token (401). Check token in [plugins.listenbrainz]")
+            on_done()
+        else
+            set_backoff()
+            cliamp.log.warn("ListenBrainz submit failed: status=" .. s)
+            on_done()
         end
-        lb_message(n .. " scrobbles sent to ListenBrainz", message_duration)
-    end
-    fetch_stats_message()
-    return true
+    end)
 end
-
------------------------------------------------------------------------------
 -- Background flush worker
 -----------------------------------------------------------------------------
 
 -- Send buffered now-playing intents: a pending clear (stop), then the latest
--- "now playing" (play). Returns true / "rate_limited" / "failed".
-local function flush_now_playing()
-    local result = true
-
-    if cliamp.store.get("pending_clear_now_playing") then
-        local last_key = cliamp.store.get("last_now_playing_key")
-        if last_key then
-            local body, status = lb_post("/playing-now/delete", { client = CLIENT_NAME })
-            if tostring(status) == "200" then
-                cliamp.store.delete("pending_clear_now_playing")
-                cliamp.store.delete("last_now_playing_key")
-                cliamp.store.delete("msid_cache")
-            elseif tostring(status) == "404" then
-                -- Nothing of ours to clear; drop the intent.
-                cliamp.store.delete("pending_clear_now_playing")
-                cliamp.store.delete("last_now_playing_key")
-            else
-                result = (tostring(status) == "429") and "rate_limited" or "failed"
-                set_backoff()
-                cliamp.log.warn("playing-now/delete failed (status=" .. tostring(status) .. "); backing off")
-            end
-        else
-            cliamp.store.delete("pending_clear_now_playing")
+-- "now playing" (play). Async; on_done() fires when the cycle is complete.
+local function flush_now_playing(on_done)
+    local function send_now_playing()
+        local pending = cliamp.store.get("pending_now_playing")
+        if not pending then
+            on_done()
+            return
         end
-    end
-
-    local pending = cliamp.store.get("pending_now_playing")
-    if pending then
-        if pending.key ~= (cliamp.store.get("last_now_playing_key") or "") then
-            -- return_msid=true gives us the recording_msid for love/pinning.
-            local body, status = lb_post("/submit-listens?return_msid=true", {
-                listen_type = "playing_now",
-                payload = {
-                    { track_metadata = build_track_metadata(pending.artist, pending.title, pending.album, pending.duration) },
-                },
-            })
-            if tostring(status) == "200" then
+        if pending.key == (cliamp.store.get("last_now_playing_key") or "") then
+            cliamp.store.delete("pending_now_playing")
+            on_done()
+            return
+        end
+        -- return_msid=true gives us the recording_msid for love/pinning.
+        http_post_async("/submit-listens?return_msid=true", {
+            listen_type = "playing_now",
+            payload = {
+                { track_metadata = build_track_metadata(pending.artist, pending.title, pending.album, pending.duration) },
+            },
+        }, function(body, status)
+            local s = tostring(status)
+            if s == "200" then
                 local data = decode(body)
                 if data and data.recording_msid then
                     cliamp.store.set("msid_cache", {
@@ -440,24 +503,44 @@ local function flush_now_playing()
                 cliamp.store.set("last_now_playing_key", pending.key)
                 cliamp.store.delete("pending_now_playing")
             else
-                result = (tostring(status) == "429") and "rate_limited" or "failed"
                 set_backoff()
-                cliamp.log.debug("playing_now submission failed: status=" .. tostring(status))
+                cliamp.log.debug("playing_now submission failed: status=" .. s)
             end
-        else
-            cliamp.store.delete("pending_now_playing")
-        end
+            on_done()
+        end)
     end
 
-    return result
+    if cliamp.store.get("pending_clear_now_playing") then
+        local last_key = cliamp.store.get("last_now_playing_key")
+        if not last_key then
+            cliamp.store.delete("pending_clear_now_playing")
+            send_now_playing()
+            return
+        end
+        http_post_async("/playing-now/delete", { client = CLIENT_NAME }, function(body, status)
+            local s = tostring(status)
+            if s == "200" or s == "404" then
+                -- Cleared (or nothing of ours to clear): drop the intent.
+                cliamp.store.delete("pending_clear_now_playing")
+                cliamp.store.delete("last_now_playing_key")
+                cliamp.store.delete("msid_cache")
+            else
+                set_backoff()
+                cliamp.log.warn("playing-now/delete failed (status=" .. s .. "); backing off")
+            end
+            send_now_playing()
+        end)
+    else
+        send_now_playing()
+    end
 end
 
--- Background worker. All plugin HTTP happens here, never in event hooks.
--- A slow or hanging API can still abort this callback via cliamp's 5s
--- deadline, but everything it sends is already persisted, so nothing is
--- lost and the next scheduled flush retries. The next flush is scheduled
--- FIRST so an abort can never stop the chain.
+-- Background worker. All plugin HTTP happens asynchronously in curl
+-- subprocesses, so neither event hooks nor this timer callback can ever be
+-- aborted by cliamp's 5s deadline — even when the API is slow. The next
+-- flush is scheduled FIRST so the chain always survives.
 local flush_timer = nil
+local flushing = false
 local flush  -- forward declaration; flush() schedules the next run
 
 local function schedule_flush(delay)
@@ -476,14 +559,21 @@ flush = function()
         schedule_flush(60.0)
         return
     end
-    -- Always keep the chain alive, even if the work below aborts mid-call.
+    if flushing then
+        -- Previous cycle still in flight; skip this tick.
+        schedule_flush(60.0)
+        return
+    end
+    -- Always keep the chain alive.
     schedule_flush(60.0)
 
-    local scrobble_result = flush_scrobbles()
-    local np_result = flush_now_playing()
-    if scrobble_result == "failed" or np_result == "failed" then
-        set_backoff()
+    flushing = true
+    local function done()
+        flushing = false
     end
+    flush_scrobbles(function()
+        flush_now_playing(done)
+    end)
 end
 
 
@@ -491,65 +581,79 @@ end
 -- Love / hate feedback
 -----------------------------------------------------------------------------
 
--- Resolve a recording identifier for the current track: prefer the msid we
--- got from the playing_now submission, otherwise look it up by name.
-local function resolve_recording_id()
+-- Resolve a recording identifier for the current track, asynchronously:
+-- prefer the msid cached from the last successful now-playing submission,
+-- otherwise look it up by name. on_done(id_type, id) — both nil when the
+-- recording can't be identified.
+local function resolve_recording_id(on_done)
     -- Prefer the msid cached from the last successful now-playing submission.
     local cache = cliamp.store.get("msid_cache")
     if cache and cache.msid then
         local artist, title = get_current_meta()
         if cache.key == track_key(artist, title) then
-            return "recording_msid", cache.msid
+            on_done("recording_msid", cache.msid)
+            return
         end
     end
 
     local artist, title = get_current_meta()
-    if title == "" then return nil, nil end
-
-    local body, status = lb_get("/metadata/lookup/?recording_name=" .. urlencode(title)
-        .. "&artist_name=" .. urlencode(artist))
-    if tostring(status) == "200" then
-        local data = decode(body)
-        if data then
-            if data.recording_mbid then
-                return "recording_mbid", data.recording_mbid
-            end
-            if data.recording_msid then
-                return "recording_msid", data.recording_msid
-            end
-        end
+    if title == "" then
+        on_done(nil, nil)
+        return
     end
-    return nil, nil
-end
 
--- Query the current feedback score for a recording (-1, 0 or 1), or nil
--- when it can't be determined.
-local function get_feedback_score(id_type, id)
-    if not username or username == "" then return nil end
-
-    local param = id_type == "recording_mbid" and "recording_mbids" or "recording_msids"
-    local body, status = lb_get("/feedback/user/" .. urlencode(username)
-        .. "/get-feedback-for-recordings?" .. param .. "=" .. urlencode(id))
-    if tostring(status) == "200" then
-        local data = decode(body)
-        if data and data.feedback then
-            for _, item in ipairs(data.feedback) do
-                local match = id_type == "recording_mbid"
-                    and item.recording_mbid == id or item.recording_msid == id
-                if match then
-                    return tonumber(item.score) or 0
+    http_get_async("/metadata/lookup/?recording_name=" .. urlencode(title)
+        .. "&artist_name=" .. urlencode(artist), function(body, status)
+        if tostring(status) == "200" then
+            local data = decode(body)
+            if data then
+                if data.recording_mbid then
+                    on_done("recording_mbid", data.recording_mbid)
+                    return
+                end
+                if data.recording_msid then
+                    on_done("recording_msid", data.recording_msid)
+                    return
                 end
             end
         end
-    end
-    return nil
+        on_done(nil, nil)
+    end)
 end
 
-local function set_feedback(id_type, id, score)
+-- Query the current feedback score for a recording (-1, 0 or 1), or nil when
+-- it can't be determined. Async.
+local function get_feedback_score(id_type, id, on_done)
+    if not username or username == "" then on_done(nil) return end
+
+    local param = id_type == "recording_mbid" and "recording_mbids" or "recording_msids"
+    http_get_async("/feedback/user/" .. urlencode(username)
+        .. "/get-feedback-for-recordings?" .. param .. "=" .. urlencode(id),
+        function(body, status)
+        if tostring(status) == "200" then
+            local data = decode(body)
+            if data and data.feedback then
+                for _, item in ipairs(data.feedback) do
+                    local match = id_type == "recording_mbid"
+                        and item.recording_mbid == id or item.recording_msid == id
+                    if match then
+                        on_done(tonumber(item.score) or 0)
+                        return
+                    end
+                end
+            end
+        end
+        on_done(nil)
+    end)
+end
+
+-- Submit love/hate feedback. Async; on_done(ok).
+local function set_feedback(id_type, id, score, on_done)
     local body = { score = score }
     body[id_type] = id
-    local resp, status = lb_post("/feedback/recording-feedback", body)
-    return tostring(status) == "200"
+    http_post_async("/feedback/recording-feedback", body, function(body, status)
+        on_done(tostring(status) == "200")
+    end)
 end
 
 local function love_track()
@@ -565,33 +669,37 @@ local function love_track()
         return
     end
 
-    local id_type, id = resolve_recording_id()
-    if not id then
-        lb_message("[ListenBrainz] Couldn't identify this recording (no MBID match)", message_duration)
-        return
-    end
-
-    local score = get_feedback_score(id_type, id)
-    if score == nil then
-        -- No username configured (or query failed): fall back to local state.
-        local loved = cliamp.store.get("loved") or {}
-        score = loved[id] and 1 or 0
-    end
-
-    local new_score = (score == 1) and 0 or 1
-    if set_feedback(id_type, id, new_score) then
-        if new_score == 1 then
-            lb_message("♥ Loved: " .. artist .. " - " .. title, message_duration)
-        else
-            lb_message("♡ Unloved: " .. artist .. " - " .. title, message_duration)
+    resolve_recording_id(function(id_type, id)
+        if not id then
+            lb_message("[ListenBrainz] Couldn't identify this recording (no MBID match)", message_duration)
+            return
         end
-        local loved = cliamp.store.get("loved") or {}
-        loved[id] = (new_score == 1)
-        cliamp.store.set("loved", loved)
-    else
-        cliamp.log.warn("ListenBrainz feedback submission failed")
-        lb_message("[ListenBrainz] Unable to update love status now", message_duration)
-    end
+
+        get_feedback_score(id_type, id, function(score)
+            if score == nil then
+                -- No username configured (or query failed): fall back to local state.
+                local loved = cliamp.store.get("loved") or {}
+                score = loved[id] and 1 or 0
+            end
+
+            local new_score = (score == 1) and 0 or 1
+            set_feedback(id_type, id, new_score, function(ok)
+                if ok then
+                    if new_score == 1 then
+                        lb_message("♥ Loved: " .. artist .. " - " .. title, message_duration)
+                    else
+                        lb_message("♡ Unloved: " .. artist .. " - " .. title, message_duration)
+                    end
+                    local loved = cliamp.store.get("loved") or {}
+                    loved[id] = (new_score == 1)
+                    cliamp.store.set("loved", loved)
+                else
+                    cliamp.log.warn("ListenBrainz feedback submission failed")
+                    lb_message("[ListenBrainz] Unable to update love status now", message_duration)
+                end
+            end)
+        end)
+    end)
 end
 
 -----------------------------------------------------------------------------
@@ -615,45 +723,49 @@ local function pin_track()
         return
     end
 
-    local id_type, id = resolve_recording_id()
-    if not id then
-        lb_message("[ListenBrainz] Couldn't identify this recording (no MBID match)", message_duration)
-        return
-    end
+    resolve_recording_id(function(id_type, id)
+        if not id then
+            lb_message("[ListenBrainz] Couldn't identify this recording (no MBID match)", message_duration)
+            return
+        end
 
-    -- What is currently pinned?
-    local body, status = lb_get("/user/" .. urlencode(username) .. "/pins/current")
-    local pinned_msid, pinned_mbid = nil, nil
-    if tostring(status) == "200" then
-        local data = decode(body)
-        if data and data.pinned_recording then
-            pinned_msid = data.pinned_recording.recording_msid
-            pinned_mbid = data.pinned_recording.recording_mbid
-        end
-    end
+        -- What is currently pinned?
+        http_get_async("/user/" .. urlencode(username) .. "/pins/current", function(body, status)
+            local pinned_msid, pinned_mbid = nil, nil
+            if tostring(status) == "200" then
+                local data = decode(body)
+                if data and data.pinned_recording then
+                    pinned_msid = data.pinned_recording.recording_msid
+                    pinned_mbid = data.pinned_recording.recording_mbid
+                end
+            end
 
-    -- If the currently pinned recording is this track, unpin it; otherwise pin it.
-    local is_pinned = (id_type == "recording_msid" and pinned_msid == id)
-        or (id_type == "recording_mbid" and pinned_mbid == id)
-    if is_pinned then
-        local _, pstatus = lb_post("/unpin", {})
-        if tostring(pstatus) == "200" then
-            lb_message("Unpinned: " .. artist .. " - " .. title, message_duration)
-        else
-            cliamp.log.warn("ListenBrainz unpin failed: status=" .. tostring(pstatus))
-            lb_message("[ListenBrainz] Unable to unpin now", message_duration)
-        end
-    else
-        local pin_body = {}
-        pin_body[id_type] = id
-        local _, pstatus = lb_post("/pin", pin_body)
-        if tostring(pstatus) == "200" then
-            lb_message("📌 Pinned: " .. artist .. " - " .. title, message_duration)
-        else
-            cliamp.log.warn("ListenBrainz pin failed: status=" .. tostring(pstatus))
-            lb_message("[ListenBrainz] Unable to pin now", message_duration)
-        end
-    end
+            -- If the currently pinned recording is this track, unpin; else pin.
+            local is_pinned = (id_type == "recording_msid" and pinned_msid == id)
+                or (id_type == "recording_mbid" and pinned_mbid == id)
+            local path, pin_body
+            if is_pinned then
+                path = "/unpin"
+                pin_body = {}
+            else
+                path = "/pin"
+                pin_body = {}
+                pin_body[id_type] = id
+            end
+            http_post_async(path, pin_body, function(body, pstatus)
+                if tostring(pstatus) == "200" then
+                    if is_pinned then
+                        lb_message("Unpinned: " .. artist .. " - " .. title, message_duration)
+                    else
+                        lb_message("📌 Pinned: " .. artist .. " - " .. title, message_duration)
+                    end
+                else
+                    cliamp.log.warn("ListenBrainz pin failed: status=" .. tostring(pstatus))
+                    lb_message("[ListenBrainz] Unable to update pin now", message_duration)
+                end
+            end)
+        end)
+    end)
 end
 
 -----------------------------------------------------------------------------
@@ -683,6 +795,26 @@ p:on("app.start", function()
         lb_message("[ListenBrainz] Not configured — add your token to [plugins.listenbrainz]", message_duration * 2)
     else
         cliamp.log.info("ready (token " .. (username and "and username" or "only") .. " configured)")
+    end
+    -- Verify curl is usable through cliamp.exec (needs the "exec" permission
+    -- and curl in [plugins] allowed_binaries). If not, scrobbles buffer until
+    -- it is fixed; the plugin never crashes either way.
+    local handle, err = cliamp.exec.run("curl", { "--version" }, {
+        on_exit = function(code)
+            if code == 0 then
+                exec_ready = true
+                cliamp.log.info("curl via cliamp.exec ready")
+            else
+                exec_ready = false
+                cliamp.log.error("listenbrainz: curl probe failed (code " .. tostring(code) .. ")")
+            end
+        end,
+        timeout = 10,
+    })
+    if not handle then
+        exec_ready = false
+        cliamp.log.error("listenbrainz: curl unavailable via cliamp.exec ("
+            .. tostring(err) .. ") — add 'curl' to [plugins] allowed_binaries in config.toml and restart")
     end
     -- Kick off the background flush; anything buffered (e.g. scrobbles from
     -- a previous session while the API was down) catches up here.

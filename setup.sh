@@ -90,6 +90,28 @@ update_config() {
     fi
 }
 
+# Ensure the top-level [plugins] section allows curl, which the plugin uses
+# via cliamp.exec for all HTTP. Defaults are yt-dlp/ffmpeg; we merge curl in.
+ensure_allowed_binaries() {
+    if ! grep -q "^\[plugins\]" "$CONFIG_FILE"; then
+        {
+            echo ""
+            echo "[plugins]"
+        } >> "$CONFIG_FILE"
+    fi
+    local cur
+    cur=$(sed -n 's/^allowed_binaries = "\(.*\)"/\1/p' "$CONFIG_FILE" | tail -1)
+    if [[ -z "$cur" ]]; then
+        sed_inplace "/^\[plugins\]/a allowed_binaries = \"curl\"" "$CONFIG_FILE"
+        print_success "curl added to [plugins] allowed_binaries"
+    elif [[ "$cur" != *"curl"* ]]; then
+        sed_inplace "s/^allowed_binaries = \"\(.*\)\"/allowed_binaries = \"\1, curl\"/" "$CONFIG_FILE"
+        print_success "curl merged into [plugins] allowed_binaries"
+    else
+        print_success "curl already allowed"
+    fi
+}
+
 print_header
 
 # Step 1: API token
@@ -124,6 +146,10 @@ if [[ -n "$username" ]]; then
 fi
 print_success "Credentials saved to $CONFIG_FILE"
 echo ""
+
+# Step 4: Allow curl for cliamp.exec (the plugin runs its HTTP through curl
+# subprocesses so a slow ListenBrainz can never stall playback).
+ensure_allowed_binaries
 
 # Summary
 print_header

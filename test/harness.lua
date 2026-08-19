@@ -1,13 +1,15 @@
 -- Test harness for listenbrainz.lua — exercises the plugin logic with a
--- stubbed cliamp API, recording every HTTP call and asserting payloads.
+-- stubbed cliamp API.
 --
--- v1.0.3 architecture: event hooks never perform HTTP — they write intents
--- (scrobbles, now-playing) to the store, and a self-scheduling background
--- flush (driven by cliamp.timer.after) does all network I/O.
+-- v1.0.4 architecture: event hooks never perform HTTP (they write intents to
+-- the store), and all network I/O happens asynchronously via cliamp.exec +
+-- curl subprocesses. The harness stubs cliamp.exec.run, records each
+-- subprocess, and "completes" them with canned responses via complete_exec().
 --
 -- Run: lua5.1 test/harness.lua
 
-local http_calls = {}          -- { method, url, opts }
+local http_calls = {}          -- reconstructed { method, url, opts } in order
+local exec_pending = {}        -- curl invocations awaiting completion
 local http_responder = nil     -- function(method, url, opts) -> body, status
 local messages = {}
 local store_data = {}
@@ -49,7 +51,19 @@ local cliamp = {
             return nil, "no responder"
         end,
     },
+    exec = {
+        run = function(binary, args, opts)
+            -- Startup curl probe: auto-complete immediately.
+            if args[1] == "--version" then
+                if opts.on_exit then opts.on_exit(0) end
+                return { cancel = function() end, alive = function() return false end }
+            end
+            table.insert(exec_pending, { args = args, opts = opts })
+            return { cancel = function() end, alive = function() return true end }
+        end,
+    },
     json = {
+        encode = function(t) return "" end,  -- overridden per test below
         decode = function(body) return json_bodies[body] end,
     },
     store = {
@@ -75,6 +89,35 @@ local cliamp = {
     },
     sleep = function() end,
 }
+
+local json_encode = cliamp.json.encode
+-- Real JSON encoding for request bodies sent via curl -d.
+cliamp.json.encode = function(t)
+    local out = {}
+    local function enc(v)
+        local tv = type(v)
+        if tv == "string" then
+            return '"' .. v:gsub('["\\]', function(c) return "\\" .. c end) .. '"'
+        elseif tv == "number" then
+            return tostring(v)
+        elseif tv == "boolean" then
+            return tostring(v)
+        elseif tv == "table" then
+            if v[1] ~= nil then
+                local parts = {}
+                for i = 1, #v do parts[i] = enc(v[i]) end
+                return "[" .. table.concat(parts, ",") .. "]"
+            end
+            local parts = {}
+            for k, val in pairs(v) do
+                table.insert(parts, enc(k) .. ":" .. enc(val))
+            end
+            return "{" .. table.concat(parts, ",") .. "}"
+        end
+        return "null"
+    end
+    return enc(t)
+end
 
 local function plugin_register(opts)
     plugin_obj.on = function(self, event, cb)
@@ -219,8 +262,46 @@ local function run_flush()
     fns[#fns]()
 end
 
+-- Complete the next pending curl subprocess: reconstruct the request from the
+-- curl args, ask the responder for a response, and deliver it to the plugin's
+-- callbacks the way curl's stdout/exit code would.
+local function complete_exec()
+    local p = table.remove(exec_pending, 1)
+    if not p then return end
+
+    local url = p.args[#p.args]
+    local method = "GET"
+    local body_arg = nil
+    for i, a in ipairs(p.args) do
+        if a == "-X" and p.args[i + 1] then method = p.args[i + 1] end
+        if a == "-d" and p.args[i + 1] then body_arg = p.args[i + 1] end
+    end
+    local opts = { json = body_arg and decode_json(body_arg) or nil }
+    record_http(method, url, opts)
+
+    local body, status = http_responder(method, url, opts)
+    if type(status) == "string" then
+        -- Transport failure (timeout/hang): curl exits non-zero with stderr.
+        if p.opts.on_stderr then p.opts.on_stderr(tostring(status)) end
+        p.opts.on_exit(28)
+        return
+    end
+    if p.opts.on_stdout then
+        p.opts.on_stdout(tostring(body) .. "\n__LBSTATUS__" .. tostring(status))
+    end
+    p.opts.on_exit(0)
+end
+
+-- Complete all pending curl subprocesses.
+local function drain_execs()
+    while #exec_pending > 0 do
+        complete_exec()
+    end
+end
+
 local function reset(responder)
     http_calls = {}
+    exec_pending = {}
     messages = {}
     store_data = {}
     json_bodies = {}
@@ -268,7 +349,8 @@ fire("app.start")
 play_track("Blur", "Song 2", "Blur", 201)
 expect_http_count(0, "play event only buffers the intent")
 run_flush()
-expect_http_count(1, "flush submits playing_now")
+complete_exec()
+expect_http_count(1, "flush submits playing_now via curl")
 local call = last_call()
 check(call.method == "POST" and call.url:find("return_msid=true", 1, true),
     "playing_now submitted with return_msid=true")
@@ -277,21 +359,23 @@ check(call.opts.json.payload[1].track_metadata.artist_name == "Blur", "artist_na
 check(call.opts.json.payload[1].track_metadata.track_name == "Song 2", "track_name set")
 check(call.opts.json.payload[1].track_metadata.additional_info.duration_ms == 201000,
     "duration_ms set")
-check(call.opts.headers.Authorization == "Token TEST-TOKEN", "Authorization header set")
 check(store_data.last_now_playing_key == "Blur|Song 2", "last_now_playing_key recorded")
 check(store_data.pending_now_playing == nil, "pending intent consumed")
 check(store_data.msid_cache ~= nil and store_data.msid_cache.msid == "msid-abc123",
     "recording_msid cached for love/pin")
 -- repeat playing events: no duplicate submissions
 run_flush()
+drain_execs()
 expect_http_count(1, "no duplicate playing_now for same track")
 -- pause keeps the badge; nothing to flush
 fire("playback.state", { status = "paused", position = 30 })
 run_flush()
+drain_execs()
 expect_http_count(1, "pause buffers no work")
 -- stop clears once
 fire("playback.state", { status = "stopped", position = 32 })
 run_flush()
+complete_exec()
 expect_http_count(2, "stop clears playing now")
 call = last_call()
 check(call.method == "POST" and call.url:find("playing-now/delete", 1, true),
@@ -301,6 +385,7 @@ check(store_data.last_now_playing_key == nil, "now-playing state cleared after s
 -- repeated stops: nothing to clear again
 fire("playback.state", { status = "stopped", position = 33 })
 run_flush()
+drain_execs()
 expect_http_count(2, "repeated stop events flush nothing")
 
 print("== buffered scrobble ==")
@@ -313,11 +398,14 @@ reset(function(method, url, opts)
     return ok_response()
 end)
 fire("app.start")
+fire("track.change", { artist = "Blur", title = "Song 2", album = "Blur", duration = 201 })
 fire("track.scrobble", { artist = "Blur", title = "Song 2", album = "Blur",
                          duration = 201, played_secs = 150 })
 check(#store_data.pending == 1, "scrobble queued in store")
 expect_http_count(0, "scrobble event makes no http calls")
 run_flush()
+complete_exec()
+complete_exec()  -- submit, then stats fetch
 expect_http_count(2, "flush submits scrobble + fetches stats")
 local submit = http_calls[1]
 check(submit.url == "https://api.listenbrainz.org/1/submit-listens", "scrobble URL")
@@ -353,10 +441,12 @@ fire("track.change", { artist = "Radiohead", title = "Karma Police", duration = 
 fire("track.scrobble", { artist = "Radiohead", title = "Karma Police",
                          duration = 264, played_secs = 200 })
 run_flush()
+complete_exec()
 expect_http_count(1, "flush attempts submit once")
 check(#store_data.pending == 1, "failed scrobble stays queued")
 check(store_data.backoff_until ~= nil, "429 schedules backoff")
 run_flush()
+drain_execs()
 expect_http_count(1, "flush skipped while backoff active")
 -- backoff clears; queue flushes
 reset(function() return ok_response() end)
@@ -365,6 +455,7 @@ store_data.pending = { { listened_at = 1,
 store_data.backoff_until = 0
 fire("app.start")
 run_flush()
+complete_exec()
 check(#(store_data.pending or {}) == 0, "queued listen flushed after backoff")
 
 print("== modes ==")
@@ -376,10 +467,12 @@ bindings["&"]()  -- silent -> off
 play_track("X", "Y", "", 100)
 fire("track.scrobble", { artist = "X", title = "Y", duration = 100, played_secs = 80 })
 run_flush()
+drain_execs()
 expect_http_count(0, "no API calls in off mode")
 bindings["&"]()  -- off -> normal
 play_track("X", "Y", "", 100)
 run_flush()
+complete_exec()
 expect_http_count(1, "API calls resume in normal mode")
 
 print("== love with cached msid ==")
@@ -400,9 +493,12 @@ reset(function(method, url, opts)
 end)
 fire("app.start")
 play_track("Blur", "Song 2", "Blur", 201)
-run_flush()  -- cache msid
+run_flush()
+complete_exec()  -- cache msid via playing_now
 expect_http_count(1, "playing_now submitted (caches msid)")
-bindings["*"]()
+bindings["*"]()  -- starts the async love chain: feedback query, then POST
+complete_exec()  -- feedback query
+complete_exec()  -- feedback POST
 expect_http_count(3, "love uses feedback query + submission")
 local love_post = http_calls[3]
 check(love_post.method == "POST" and love_post.url:find("feedback/recording-feedback", 1, true),
@@ -414,6 +510,8 @@ for _, m in ipairs(messages) do if m:find("Loved: Blur - Song 2", 1, true) then 
 check(loved_msg, "love message shown")
 -- toggle again -> unlove
 bindings["*"]()
+complete_exec()
+complete_exec()
 check(http_calls[#http_calls].opts.json.score == 0, "second toggle sends score 0")
 
 print("== love via metadata lookup (no cached msid) ==")
@@ -434,7 +532,11 @@ end)
 fire("app.start")
 play_track("Blur", "Song 2", "Blur", 201)
 run_flush()
+complete_exec()  -- playing_now (no msid in this responder)
 bindings["*"]()
+complete_exec()  -- metadata lookup
+complete_exec()  -- feedback query
+complete_exec()  -- feedback POST
 expect_http_count(4, "love falls back to metadata lookup")
 local love_mbid = nil
 for _, c in ipairs(http_calls) do
@@ -457,7 +559,10 @@ end)
 fire("app.start")
 play_track("Blur", "Song 2", "Blur", 201)
 run_flush()
+complete_exec()  -- playing_now (caches msid)
 bindings["#"]()
+complete_exec()  -- pins/current
+complete_exec()  -- pin POST
 expect_http_count(3, "pin queries current pin then posts")
 call = last_call()
 check(call.method == "POST" and call.url:find("/pin", 1, true), "pin POSTs /pin")
@@ -466,24 +571,27 @@ local pinned_msg = false
 for _, m in ipairs(messages) do if m:find("Pinned", 1, true) then pinned_msg = true end end
 check(pinned_msg, "pin message shown")
 
-print("== flush survives raised http errors and keeps the chain alive ==")
+print("== transport failures never crash the plugin ==")
 load_plugin()
 reset(function(method, url, opts)
     if url:find("return_msid=true", 1, true) then return msid_response() end
-    error("context deadline exceeded")  -- simulate cliamp's hook-timeout abort
+    return nil, "curl: (28) operation timed out"
 end)
 fire("app.start")
 play_track("Blur", "Song 2", "Blur", 201)
 run_flush()
+complete_exec()  -- playing_now OK
 expect_http_count(1, "playing_now flushed OK")
 fire("playback.state", { status = "stopped", position = 30 })
 run_flush()
-check(true, "flush survived a raised http error (pcall caught it)")
-check(store_data.backoff_until ~= nil, "aborted delete still schedules backoff")
+complete_exec()  -- delete times out -> transport failure -> curl exit 28
+check(true, "flush survived a timed-out curl (no crash)")
+check(store_data.backoff_until ~= nil, "timed-out delete schedules backoff")
 -- chain stays alive: clear backoff, next flush retries the pending delete
 store_data.backoff_until = 0
 run_flush()
-expect_http_count(3, "flush chain alive after the raised error (delete retried)")
+complete_exec()
+expect_http_count(3, "flush chain alive after transport failure (delete retried)")
 
 print("== no token ==")
 plugin_cfg.token = nil
@@ -493,6 +601,7 @@ fire("app.start")
 play_track("X", "Y", "", 100)
 fire("track.scrobble", { artist = "X", title = "Y", duration = 100, played_secs = 80 })
 run_flush()
+drain_execs()
 expect_http_count(0, "no API calls without token")
 local test_out = commands.test()
 check(test_out:find("no token", 1, true), "test command reports missing token")

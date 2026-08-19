@@ -35,11 +35,25 @@ The plugin installs as `listenbrainz` (the `cliamp-plugin-` prefix is
 stripped). `cliamp plugins trust` asks you to review the source and its
 permissions before it runs — that's cliamp's normal approval flow.
 
-### 2. Get your API token
+### 2. Allow curl (one line in the config)
+
+The plugin runs all ListenBrainz HTTP through `curl` subprocesses (via
+cliamp's `exec` permission) so a slow or unreachable ListenBrainz can never
+stall playback or trip cliamp's 5-second plugin deadline. Allow `curl` in
+`~/.config/cliamp/config.toml`:
+
+```toml
+[plugins]
+allowed_binaries = "curl"
+```
+
+(`./setup.sh` does this for you.)
+
+### 3. Get your API token
 
 Open <https://listenbrainz.org/settings/>, log in, and copy the **API Token**.
 
-### 3. Configure
+### 4. Configure
 
 The easiest way is the setup script — it opens the settings page for you and
 writes the config:
@@ -56,7 +70,7 @@ token    = "YOUR-API-TOKEN"      # required — from listenbrainz.org/settings
 username = "your-lb-username"    # optional — enables stats + pinning
 ```
 
-### 4. Restart cliamp and verify
+### 5. Restart cliamp and verify
 
 ```bash
 cliamp plugins call listenbrainz test
@@ -103,9 +117,11 @@ cliamp plugins call listenbrainz test     # verify token by submitting a "now pl
   never touch the network. They write intents — scrobbles and now-playing —
   to the plugin's persistent store
   (`~/.local/share/cliamp/plugins/listenbrainz/store.json`), and a background
-  worker flushes them. This keeps the plugin invisible to cliamp's 5-second
-  plugin-callback deadline, so a slow or unreachable ListenBrainz can never
-  stall playback or produce hook errors.
+  worker flushes them. Every request runs in a `curl` subprocess via
+  cliamp's `exec` API (bounded by `--max-time 15`), whose completion
+  callbacks are **not** subject to cliamp's 5-second plugin deadline — so
+  even a completely hung ListenBrainz can never abort a hook, stall
+  playback, or lose a scrobble.
 - **Scrobbling.** cliamp fires a `track.scrobble` event once a track is ≥ 50 %
   played or ≥ 4 minutes in — exactly ListenBrainz's listen criteria. The
   plugin queues a `single` listen with `listened_at` set to when the track
@@ -131,6 +147,7 @@ cliamp plugins call listenbrainz test     # verify token by submitting a "now pl
 | Symptom | Cause / fix |
 |---|---|
 | `[ListenBrainz] Not configured` on startup | No `token` in `[plugins.listenbrainz]`. Run `./setup.sh`. |
+| `curl unavailable via cliamp.exec` in `plugins.log` | The plugin needs `curl` allowed: add `allowed_binaries = "curl"` under `[plugins]` in `config.toml`, then restart. Scrobbles buffer until then. |
 | `test` command prints FAILED | Check the token, then look at `~/.config/cliamp/plugins.log` for the HTTP status. 401 = wrong token. |
 | Scrobble shows "queued for retry" | Network hiccup or rate limit. The queue flushes automatically; no action needed. |
 | `*` / `#` say "no MBID match" | ListenBrainz couldn't match the track to MusicBrainz by name. Love/pin need a match; scrobbling still works. |
