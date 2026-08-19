@@ -104,9 +104,10 @@ cliamp plugins call listenbrainz test     # verify token by submitting a "now pl
   plugin submits a `single` listen with `listened_at` set to when the track
   actually started.
 - **Now playing.** On play, the plugin submits a `playing_now` listen so your
-  profile shows what you're listening to, and clears it on pause/stop. It
-  requests `return_msid=true`, which also gives us the `recording_msid` used
-  for love feedback and pinning.
+  profile shows what you're listening to, and clears it when playback stops.
+  Pausing keeps the badge (the listen is still current) and avoids an extra
+  API call on every pause. It requests `return_msid=true`, which also gives
+  us the `recording_msid` used for love feedback and pinning.
 - **Love / pin.** Uses the cached `recording_msid` from the now-playing
   submission, falling back to a `metadata/lookup` by artist + track name.
 - **Offline queue.** If a scrobble fails (no network, rate limit), it's stored

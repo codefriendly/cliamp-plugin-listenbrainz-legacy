@@ -22,7 +22,7 @@
 local p = plugin.register({
     name = "listenbrainz",
     type = "hook",
-    version = "1.0.1",
+    version = "1.0.2",
     description = "Scrobbles the current track to ListenBrainz",
     permissions = { "keymap" },
 })
@@ -32,7 +32,7 @@ local username = p:config("username")
 
 local API_URL = "https://api.listenbrainz.org/1"
 local CLIENT_NAME = "cliamp-listenbrainz"
-local PLUGIN_VERSION = "1.0.1"
+local PLUGIN_VERSION = "1.0.2"
 
 local message_duration = 10
 local queue_timer = nil
@@ -410,6 +410,10 @@ local function submit_now_playing(artist, title, album, duration_secs)
         end
         now_playing_key = track_key(artist, title)
     else
+        -- Any failure backs off so repeated play events don't hammer a
+        -- throttled or strained server (a hung request would otherwise
+        -- abort the hook via cliamp's 5s callback deadline).
+        set_backoff()
         cliamp.log.debug("playing_now submission failed: status=" .. tostring(status))
     end
 end
@@ -426,13 +430,17 @@ local function clear_now_playing()
 
     -- Only clear if the current playing_now was submitted by this plugin.
     local body, status = lb_post("/playing-now/delete", { client = CLIENT_NAME })
-    if tostring(status) == "404" then
+    if tostring(status) == "200" then
+        -- cleared
+    elseif tostring(status) == "404" then
         cliamp.log.debug("no playing_now from " .. CLIENT_NAME .. " to clear")
-    elseif tostring(status) == "429" then
+    else
+        -- Any failure (429, 5xx, or a hang that aborted the request) backs
+        -- off so we don't keep retrying against a throttled or strained
+        -- server — a hung request would abort the hook via cliamp's 5s
+        -- callback deadline.
         set_backoff()
-        cliamp.log.warn("playing-now/delete rate limited; backing off")
-    elseif tostring(status) ~= "200" then
-        cliamp.log.debug("playing-now/delete failed: status=" .. tostring(status))
+        cliamp.log.warn("playing-now/delete failed (status=" .. tostring(status) .. "); backing off")
     end
 end
 
@@ -666,7 +674,11 @@ p:on("playback.state", function(data)
                 end
             end
         end
-    elseif data.status == "paused" or data.status == "stopped" then
+    elseif data.status == "stopped" then
+        -- Pausing keeps the "now playing" badge (the listen is still
+        -- current); stopping clears it. Clearing on pause would fire an
+        -- extra HTTP call on every pause and is exactly what used to
+        -- trigger hook timeouts, so we deliberately skip it.
         clear_now_playing()
         now_playing_key = nil
     end
