@@ -99,21 +99,29 @@ cliamp plugins call listenbrainz test     # verify token by submitting a "now pl
 
 ## How it works
 
+- **Buffered, never blocking.** Event hooks (play, pause, stop, scrobble)
+  never touch the network. They write intents — scrobbles and now-playing —
+  to the plugin's persistent store
+  (`~/.local/share/cliamp/plugins/listenbrainz/store.json`), and a background
+  worker flushes them. This keeps the plugin invisible to cliamp's 5-second
+  plugin-callback deadline, so a slow or unreachable ListenBrainz can never
+  stall playback or produce hook errors.
 - **Scrobbling.** cliamp fires a `track.scrobble` event once a track is ≥ 50 %
   played or ≥ 4 minutes in — exactly ListenBrainz's listen criteria. The
-  plugin submits a `single` listen with `listened_at` set to when the track
+  plugin queues a `single` listen with `listened_at` set to when the track
   actually started.
-- **Now playing.** On play, the plugin submits a `playing_now` listen so your
+- **Now playing.** On play, the plugin queues a `playing_now` listen so your
   profile shows what you're listening to, and clears it when playback stops.
-  Pausing keeps the badge (the listen is still current) and avoids an extra
-  API call on every pause. It requests `return_msid=true`, which also gives
-  us the `recording_msid` used for love feedback and pinning.
+  Pausing keeps the badge (the listen is still current). It requests
+  `return_msid=true`, which also gives us the `recording_msid` used for love
+  feedback and pinning.
 - **Love / pin.** Uses the cached `recording_msid` from the now-playing
   submission, falling back to a `metadata/lookup` by artist + track name.
-- **Offline queue.** If a scrobble fails (no network, rate limit), it's stored
-  in the plugin's persistent store (`~/.local/share/cliamp/plugins/listenbrainz/store.json`)
-  and retried every 60 seconds. Rate-limit (HTTP 429) responses back off
-  exponentially instead of hammering the API.
+- **Retry & backoff.** The worker runs every minute, sends scrobbles in
+  batches of up to 20, and backs off exponentially on failures (rate limits,
+  outages, hangs) — nothing is lost, and it all catches up when the API
+  recovers. The next flush is always scheduled first, so even a killed
+  callback can't stop the chain.
 - **Privacy.** Your token never leaves the machine — it lives only in
   `~/.config/cliamp/config.toml`, is sent only to `api.listenbrainz.org`, and
   the plugin makes no other network calls.

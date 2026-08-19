@@ -22,7 +22,7 @@
 local p = plugin.register({
     name = "listenbrainz",
     type = "hook",
-    version = "1.0.2",
+    version = "1.0.3",
     description = "Scrobbles the current track to ListenBrainz",
     permissions = { "keymap" },
 })
@@ -32,10 +32,9 @@ local username = p:config("username")
 
 local API_URL = "https://api.listenbrainz.org/1"
 local CLIENT_NAME = "cliamp-listenbrainz"
-local PLUGIN_VERSION = "1.0.2"
+local PLUGIN_VERSION = "1.0.3"
 
 local message_duration = 10
-local queue_timer = nil
 
 -- ListenBrainz modes:
 -- normal = everything works, messages shown
@@ -56,11 +55,6 @@ local session_scrobbles = 0
 local current_track_artist = nil
 local current_track_title = nil
 local current_track_album = nil
-
--- Now-playing bookkeeping: one playing_now submission per track, plus the
--- recording_msid returned by the server (used for love feedback / pinning).
-local now_playing_key = nil
-local current_msid = nil
 
 -----------------------------------------------------------------------------
 -- Helpers
@@ -287,43 +281,10 @@ local function submit_listens(payload)
     return false
 end
 
--- Flush queued listens that failed earlier (offline / rate limited).
-local function flush_queue()
-    if not enabled() then return end
-    if not token then return end
-    if backoff_active() then return end
-
-    local pending = queue_get()
-    if #pending == 0 then return end
-
-    -- Send at most 20 listens per request.
-    local batch = {}
-    local n = math.min(#pending, 20)
-    for i = 1, n do
-        table.insert(batch, pending[i])
-    end
-
-    local result = submit_listens(batch)
-    if result == true then
-        for i = 1, n do
-            table.remove(pending, 1)
-        end
-        queue_set(pending)
-        if n == 1 then
-            lb_message("Queued scrobble submitted to ListenBrainz", message_duration)
-        else
-            lb_message(n .. " queued scrobbles submitted to ListenBrainz", message_duration)
-        end
-    elseif result == "rate_limited" then
-        -- backoff already set; try again later
-    else
-        set_backoff()
-    end
-end
-
--- Scrobble the current track. `played_secs` is how long the track has been
--- playing, so the listen timestamp points at the actual start of the track.
-local function do_scrobble(track, played_secs)
+-- Queue a listen for the background flush. Never performs HTTP, so event
+-- hooks can't hit cliamp's 5s callback deadline. `played_secs` is how long
+-- the track has been playing, so the timestamp points at the actual start.
+local function queue_scrobble(track, played_secs)
     if not enabled() then return false end
     if not token then return false end
 
@@ -341,108 +302,190 @@ local function do_scrobble(track, played_secs)
         listened_at = os.time() - math.floor(played_secs),
         track_metadata = build_track_metadata(artist, title, album, duration),
     }
-
-    -- Try immediately; queue on any failure so nothing is lost.
-    local result = submit_listens({ listen })
-    if result == true then
-        session_scrobbles = session_scrobbles + 1
-        local n = count_listen(artist, title)
-        local times_suffix = n == 1 and " listen" or " listens"
-        lb_message(
-            "Scrobble Sent: " .. artist .. " - " .. title
-            .. " [Listen #" .. format_number(n) .. times_suffix .. "]",
-            message_duration
-        )
-
-        -- Secondary stats message with the account's total listen count.
-        if username and username ~= "" then
-            cliamp.timer.after(message_duration, function()
-                local body, status = lb_get("/user/" .. urlencode(username) .. "/listen-count")
-                local total = "?"
-                if tostring(status) == "200" then
-                    local data = decode(body)
-                    if data and data.payload and data.payload.count then
-                        total = format_number(data.payload.count)
-                    end
-                end
-                lb_message(
-                    "[Total: " .. total .. " | Session: " .. format_number(session_scrobbles) .. "]",
-                    message_duration
-                )
-            end)
-        end
-        return true
-    end
-
-    if result == "rate_limited" then
-        queue_push(listen)
-        lb_message("[ListenBrainz] Rate limited — scrobble queued", message_duration)
-    else
-        queue_push(listen)
-        lb_message("[ListenBrainz] Unable to scrobble now — queued for retry", message_duration)
-    end
-    return false
+    queue_push(listen)
+    return true
 end
 
------------------------------------------------------------------------------
--- Now playing
------------------------------------------------------------------------------
-
-local function submit_now_playing(artist, title, album, duration_secs)
+-- Record the now-playing intent (latest wins). No HTTP here.
+local function set_now_playing_intent(artist, title, album, duration_secs)
     if not enabled() then return end
     if not token then return end
     if not artist or not title or artist == "" or title == "" then return end
-    -- Skip while rate limited; the next play event retries after backoff.
-    if backoff_active() then return end
-
-    -- return_msid=true gives us the recording_msid for love feedback/pinning.
-    local body, status = lb_post("/submit-listens?return_msid=true", {
-        listen_type = "playing_now",
-        payload = {
-            { track_metadata = build_track_metadata(artist, title, album, duration_secs) },
-        },
+    local key = track_key(artist, title)
+    if key == (cliamp.store.get("last_now_playing_key") or "") then return end
+    cliamp.store.set("pending_now_playing", {
+        key = key,
+        artist = artist,
+        title = title,
+        album = album,
+        duration = duration_secs,
     })
-
-    if tostring(status) == "200" then
-        local data = decode(body)
-        if data and data.recording_msid then
-            current_msid = data.recording_msid
-        end
-        now_playing_key = track_key(artist, title)
-    else
-        -- Any failure backs off so repeated play events don't hammer a
-        -- throttled or strained server (a hung request would otherwise
-        -- abort the hook via cliamp's 5s callback deadline).
-        set_backoff()
-        cliamp.log.debug("playing_now submission failed: status=" .. tostring(status))
-    end
 end
 
-local function clear_now_playing()
+-- Queue a "clear now playing" for the background flush. No HTTP here.
+local function set_clear_intent()
     if not enabled() then return end
     if not token then return end
-    -- Only clear once per now-playing session: cliamp fires playback.state
-    -- on every change (pause, stop, seek, volume), and each one must not
-    -- re-fire the delete request.
-    if not now_playing_key then return end
-    -- Skip while rate limited so we don't hammer a throttled endpoint.
-    if backoff_active() then return end
+    cliamp.store.set("pending_clear_now_playing", true)
+end
 
-    -- Only clear if the current playing_now was submitted by this plugin.
-    local body, status = lb_post("/playing-now/delete", { client = CLIENT_NAME })
+-- Secondary stats message with the account's total listen count. Best-effort:
+-- runs inside the flush worker, so a failure only loses the message.
+local function fetch_stats_message()
+    if not username or username == "" then return end
+    local body, status = lb_get("/user/" .. urlencode(username) .. "/listen-count")
+    local total = "?"
     if tostring(status) == "200" then
-        -- cleared
-    elseif tostring(status) == "404" then
-        cliamp.log.debug("no playing_now from " .. CLIENT_NAME .. " to clear")
+        local data = decode(body)
+        if data and data.payload and data.payload.count then
+            total = format_number(data.payload.count)
+        end
+    end
+    lb_message(
+        "[Total: " .. total .. " | Session: " .. format_number(session_scrobbles) .. "]",
+        message_duration
+    )
+end
+
+-- Send one batch of queued scrobbles. Returns true / "rate_limited" / "failed".
+local function flush_scrobbles()
+    local pending = queue_get()
+    if #pending == 0 then return true end
+
+    -- Send at most 20 listens per request.
+    local batch = {}
+    local n = math.min(#pending, 20)
+    for i = 1, n do
+        table.insert(batch, pending[i])
+    end
+
+    local result = submit_listens(batch)
+    if result ~= true then return result end
+
+    for i = 1, n do
+        table.remove(pending, 1)
+    end
+    queue_set(pending)
+
+    if n == 1 then
+        local tm = batch[1].track_metadata
+        session_scrobbles = session_scrobbles + 1
+        local c = count_listen(tm.artist_name, tm.track_name)
+        lb_message(
+            "Scrobble Sent: " .. tm.artist_name .. " - " .. tm.track_name
+            .. " [Listen #" .. format_number(c) .. (c == 1 and " listen" or " listens") .. "]",
+            message_duration
+        )
     else
-        -- Any failure (429, 5xx, or a hang that aborted the request) backs
-        -- off so we don't keep retrying against a throttled or strained
-        -- server — a hung request would abort the hook via cliamp's 5s
-        -- callback deadline.
+        for i = 1, n do
+            local tm = batch[i].track_metadata
+            session_scrobbles = session_scrobbles + 1
+            count_listen(tm.artist_name, tm.track_name)
+        end
+        lb_message(n .. " scrobbles sent to ListenBrainz", message_duration)
+    end
+    fetch_stats_message()
+    return true
+end
+
+-----------------------------------------------------------------------------
+-- Background flush worker
+-----------------------------------------------------------------------------
+
+-- Send buffered now-playing intents: a pending clear (stop), then the latest
+-- "now playing" (play). Returns true / "rate_limited" / "failed".
+local function flush_now_playing()
+    local result = true
+
+    if cliamp.store.get("pending_clear_now_playing") then
+        local last_key = cliamp.store.get("last_now_playing_key")
+        if last_key then
+            local body, status = lb_post("/playing-now/delete", { client = CLIENT_NAME })
+            if tostring(status) == "200" then
+                cliamp.store.delete("pending_clear_now_playing")
+                cliamp.store.delete("last_now_playing_key")
+                cliamp.store.delete("msid_cache")
+            elseif tostring(status) == "404" then
+                -- Nothing of ours to clear; drop the intent.
+                cliamp.store.delete("pending_clear_now_playing")
+                cliamp.store.delete("last_now_playing_key")
+            else
+                result = (tostring(status) == "429") and "rate_limited" or "failed"
+                set_backoff()
+                cliamp.log.warn("playing-now/delete failed (status=" .. tostring(status) .. "); backing off")
+            end
+        else
+            cliamp.store.delete("pending_clear_now_playing")
+        end
+    end
+
+    local pending = cliamp.store.get("pending_now_playing")
+    if pending then
+        if pending.key ~= (cliamp.store.get("last_now_playing_key") or "") then
+            -- return_msid=true gives us the recording_msid for love/pinning.
+            local body, status = lb_post("/submit-listens?return_msid=true", {
+                listen_type = "playing_now",
+                payload = {
+                    { track_metadata = build_track_metadata(pending.artist, pending.title, pending.album, pending.duration) },
+                },
+            })
+            if tostring(status) == "200" then
+                local data = decode(body)
+                if data and data.recording_msid then
+                    cliamp.store.set("msid_cache", {
+                        key = pending.key,
+                        msid = data.recording_msid,
+                    })
+                end
+                cliamp.store.set("last_now_playing_key", pending.key)
+                cliamp.store.delete("pending_now_playing")
+            else
+                result = (tostring(status) == "429") and "rate_limited" or "failed"
+                set_backoff()
+                cliamp.log.debug("playing_now submission failed: status=" .. tostring(status))
+            end
+        else
+            cliamp.store.delete("pending_now_playing")
+        end
+    end
+
+    return result
+end
+
+-- Background worker. All plugin HTTP happens here, never in event hooks.
+-- A slow or hanging API can still abort this callback via cliamp's 5s
+-- deadline, but everything it sends is already persisted, so nothing is
+-- lost and the next scheduled flush retries. The next flush is scheduled
+-- FIRST so an abort can never stop the chain.
+local flush_timer = nil
+local flush  -- forward declaration; flush() schedules the next run
+
+local function schedule_flush(delay)
+    if flush_timer then
+        cliamp.timer.cancel(flush_timer)
+    end
+    flush_timer = cliamp.timer.after(delay or 60.0, flush)
+end
+
+flush = function()
+    if not enabled() or not token then
+        schedule_flush(60.0)
+        return
+    end
+    if backoff_active() then
+        schedule_flush(60.0)
+        return
+    end
+    -- Always keep the chain alive, even if the work below aborts mid-call.
+    schedule_flush(60.0)
+
+    local scrobble_result = flush_scrobbles()
+    local np_result = flush_now_playing()
+    if scrobble_result == "failed" or np_result == "failed" then
         set_backoff()
-        cliamp.log.warn("playing-now/delete failed (status=" .. tostring(status) .. "); backing off")
     end
 end
+
 
 -----------------------------------------------------------------------------
 -- Love / hate feedback
@@ -451,7 +494,14 @@ end
 -- Resolve a recording identifier for the current track: prefer the msid we
 -- got from the playing_now submission, otherwise look it up by name.
 local function resolve_recording_id()
-    if current_msid then return "recording_msid", current_msid end
+    -- Prefer the msid cached from the last successful now-playing submission.
+    local cache = cliamp.store.get("msid_cache")
+    if cache and cache.msid then
+        local artist, title = get_current_meta()
+        if cache.key == track_key(artist, title) then
+            return "recording_msid", cache.msid
+        end
+    end
 
     local artist, title = get_current_meta()
     if title == "" then return nil, nil end
@@ -634,14 +684,14 @@ p:on("app.start", function()
     else
         cliamp.log.info("ready (token " .. (username and "and username" or "only") .. " configured)")
     end
+    -- Kick off the background flush; anything buffered (e.g. scrobbles from
+    -- a previous session while the API was down) catches up here.
+    schedule_flush(5.0)
 end)
 
 p:on("track.change", function(track)
     has_scrobbled_current = false
     current_track_artist, current_track_title, current_track_album = normalize_track_meta(track)
-    -- A new track invalidates the now-playing + msid state.
-    now_playing_key = nil
-    current_msid = nil
 end)
 
 p:on("playback.state", function(data)
@@ -658,29 +708,26 @@ p:on("playback.state", function(data)
     local position = tonumber(get(data.position) or get(cliamp.player.position) or 0) or 0
 
     if data.status == "playing" then
-        -- Now playing: one submission per track, on the first playing event.
-        local key = track_key(artist, title)
-        if key ~= now_playing_key and title ~= "" then
-            submit_now_playing(artist, title, album, duration)
+        -- Now playing: buffer the intent; the background flush submits it.
+        if title ~= "" then
+            set_now_playing_intent(artist, title, album, duration)
         end
 
         -- Fallback scrobble for sources where track.scrobble never fires:
         -- scrobble once we're near the end (or past 30s for short clips).
+        -- Buffered like everything else — no HTTP here.
         if not has_scrobbled_current then
             local threshold = duration >= 30 and (duration - 1.5) or 30
             if position >= threshold then
-                if do_scrobble(data, position) then
+                if queue_scrobble(data, position) then
                     has_scrobbled_current = true
                 end
             end
         end
     elseif data.status == "stopped" then
         -- Pausing keeps the "now playing" badge (the listen is still
-        -- current); stopping clears it. Clearing on pause would fire an
-        -- extra HTTP call on every pause and is exactly what used to
-        -- trigger hook timeouts, so we deliberately skip it.
-        clear_now_playing()
-        now_playing_key = nil
+        -- current); stopping clears it. Both are intents: no HTTP in hooks.
+        set_clear_intent()
     end
 end)
 
@@ -700,15 +747,15 @@ p:on("track.scrobble", function(track)
     end
 
     if played_secs >= threshold then
-        if do_scrobble(track, played_secs) then
+        if queue_scrobble(track, played_secs) then
             has_scrobbled_current = true
         end
     end
 end)
 
 p:on("app.quit", function()
-    if queue_timer then
-        cliamp.timer.cancel(queue_timer)
+    if flush_timer then
+        cliamp.timer.cancel(flush_timer)
     end
 end)
 
@@ -725,6 +772,13 @@ p:command("status", function()
         "session scrobbles: " .. session_scrobbles,
         "queued: " .. #queue_get(),
     }
+    local pending = cliamp.store.get("pending_now_playing")
+    if pending then
+        table.insert(lines, "now playing pending: " .. pending.artist .. " - " .. pending.title)
+    end
+    if backoff_active() then
+        table.insert(lines, "backoff until: " .. tostring(cliamp.store.get("backoff_until")))
+    end
     local artist, title = get_current_meta()
     if title ~= "" then
         table.insert(lines, "current: " .. artist .. " - " .. title)
@@ -740,11 +794,19 @@ p:command("test", function()
     if title == "" then
         return "no track playing — nothing to test"
     end
-    submit_now_playing(artist, title, "", 0)
-    if now_playing_key == track_key(artist, title) then
+    -- Commands run under a 5-minute budget, so a direct synchronous call is
+    -- safe here (unlike event hooks, which are capped at 5s).
+    local body, status = lb_post("/submit-listens?return_msid=true", {
+        listen_type = "playing_now",
+        payload = {
+            { track_metadata = build_track_metadata(artist, title, "", 0) },
+        },
+    })
+    if tostring(status) == "200" then
         return "OK: playing_now accepted by ListenBrainz (token valid)"
     end
-    return "FAILED: check token and network, then check ~/.config/cliamp/plugins.log"
+    return "FAILED: status=" .. tostring(status)
+        .. " — check token and network, then check ~/.config/cliamp/plugins.log"
 end)
 
 -----------------------------------------------------------------------------
@@ -771,11 +833,3 @@ end)
 if not ok3 then
     cliamp.log.warn("listenbrainz: failed to bind & - " .. tostring(reason3))
 end
-
------------------------------------------------------------------------------
--- Background queue flush
------------------------------------------------------------------------------
-
-queue_timer = cliamp.timer.every(60.0, function()
-    flush_queue()
-end)
