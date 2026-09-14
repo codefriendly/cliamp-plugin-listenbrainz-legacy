@@ -17,6 +17,8 @@ local timers = { after = {}, every = {}, next_id = 0 }
 local bindings = {}
 local commands = {}
 local plugin_cfg = { token = "TEST-TOKEN", username = "testuser" }
+local now = os.time()
+local plugin_os = { time = function() return now end }
 local state = { artist = "", title = "", album = "", duration = 0, position = 0, status = "stopped" }
 local plugin_obj = {}
 
@@ -147,7 +149,7 @@ local function load_plugin()
     timers.after = {}
     timers.every = {}
     local env = { plugin = { register = plugin_register }, cliamp = cliamp,
-                  os = os, string = string, table = table, math = math,
+                  os = plugin_os, string = string, table = table, math = math,
                   pairs = pairs, ipairs = ipairs, pcall = pcall, tostring = tostring,
                   tonumber = tonumber, type = type, select = select, error = error,
                   setmetatable = setmetatable, getmetatable = getmetatable, rawset = rawset,
@@ -411,8 +413,7 @@ local submit = http_calls[1]
 check(submit.url == "https://api.listenbrainz.org/1/submit-listens", "scrobble URL")
 check(submit.opts.json.listen_type == "single", "scrobble listen_type == single")
 local track = submit.opts.json.payload[1]
-check(track.listened_at ~= nil and math.abs(track.listened_at - (os.time() - 150)) <= 1,
-    "listened_at points at track start")
+check(track.listened_at == now - 150, "listened_at points at track start")
 check(track.track_metadata.additional_info.duration_ms == 201000, "duration_ms in additional_info")
 local stats = http_calls[2]
 check(stats.method == "GET" and stats.url:find("listen-count", 1, true),
@@ -431,6 +432,81 @@ check(has_stats, "stats message shows formatted total")
 fire("track.scrobble", { artist = "Blur", title = "Song 2", album = "Blur",
                          duration = 201, played_secs = 200 })
 check(#(store_data.pending or {}) == 0, "no double scrobble for same track")
+
+print("== live stream track transitions ==")
+load_plugin()
+reset(function() return ok_response() end)
+fire("app.start")
+fire("track.change", { title = "Digitalis", duration = 0, stream = true })
+fire("playback.state", { status = "playing", artist = "Guitar", title = "Heretogether",
+                          duration = 0, position = 10, stream = true })
+fire("playback.state", { status = "playing", artist = "Guitar", title = "Heretogether",
+                          duration = 0, position = 25, stream = true })
+check(#(store_data.pending or {}) == 0, "repeated stream metadata does not scrobble")
+fire("playback.state", { status = "playing", artist = "Ketsa", title = "Folded live",
+                          duration = 0, position = 45, stream = true })
+check(#(store_data.pending or {}) == 1, "stream transition scrobbles previous song after 30s")
+local stream_listen = store_data.pending[1]
+check(stream_listen.track_metadata.artist_name == "Guitar", "stream scrobble keeps previous artist")
+check(stream_listen.track_metadata.track_name == "Heretogether", "stream scrobble keeps previous title")
+check(stream_listen.track_metadata.additional_info.duration_ms == nil,
+    "stream scrobble omits unknown duration")
+check(stream_listen.listened_at == now - 35,
+    "stream scrobble timestamp uses per-song elapsed time")
+fire("track.scrobble", { title = "Digitalis", duration = 0, played_secs = 240, stream = true })
+check(#store_data.pending == 1, "core station scrobble does not duplicate stream song")
+fire("playback.state", { status = "stopped", artist = "Ketsa", title = "Folded live",
+                          duration = 0, position = 80, stream = true })
+check(#store_data.pending == 2, "stopping scrobbles current stream song after 30s")
+check(store_data.pending[2].track_metadata.artist_name == "Ketsa"
+    and store_data.pending[2].track_metadata.track_name == "Folded live",
+    "stop scrobble uses current stream metadata")
+
+print("== short live stream tracks are skipped ==")
+load_plugin()
+reset(function() return ok_response() end)
+fire("app.start")
+fire("track.change", { title = "Digitalis", duration = 0, stream = true })
+fire("playback.state", { status = "playing", artist = "Short", title = "Interlude",
+                          duration = 0, position = 100, stream = true })
+fire("playback.state", { status = "playing", artist = "Next", title = "Song",
+                          duration = 0, position = 120, stream = true })
+check(#(store_data.pending or {}) == 0, "stream song under 30s is not scrobbled")
+
+print("== live stream exit and quit ==")
+load_plugin()
+reset(function() return ok_response() end)
+fire("app.start")
+fire("track.change", { title = "Digitalis", duration = 0, stream = true })
+fire("playback.state", { status = "playing", artist = "Exit", title = "Song",
+                          duration = 0, position = 0, stream = true })
+now = now + 45
+state.position = 0
+fire("track.change", { artist = "Local", title = "Next", duration = 180, stream = false })
+check(#(store_data.pending or {}) == 1, "leaving a stream uses wall time after position reset")
+check(store_data.pending[1].listened_at == now - 45, "track change preserves stream start time")
+
+load_plugin()
+reset(function() return ok_response() end)
+fire("app.start")
+fire("track.change", { title = "Digitalis", duration = 0, stream = true })
+fire("playback.state", { status = "playing", artist = "Final", title = "Song",
+                          duration = 0, position = 0, stream = true })
+now = now + 35
+fire("app.quit", {})
+check(#(store_data.pending or {}) == 1, "quit persists eligible final stream song")
+
+print("== finite streamed tracks use core scrobble ==")
+load_plugin()
+reset(function() return ok_response() end)
+fire("app.start")
+fire("track.change", { artist = "Plex Artist", title = "Plex Song",
+                        duration = 201, stream = true })
+fire("track.scrobble", { artist = "Plex Artist", title = "Plex Song",
+                          duration = 201, played_secs = 150, stream = true })
+check(#(store_data.pending or {}) == 1, "finite streamed provider queues core scrobble")
+check(store_data.pending[1].track_metadata.track_name == "Plex Song",
+    "finite streamed provider keeps track metadata")
 
 print("== failure keeps queue and backs off ==")
 reset(function()

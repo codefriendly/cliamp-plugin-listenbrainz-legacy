@@ -49,6 +49,12 @@ local lb_mode = MODE_NORMAL
 local has_scrobbled_current = false
 local session_scrobbles = 0
 
+-- Live radio keeps one playlist track while ICY metadata changes underneath
+-- it. Track each broadcast song separately so transitions can finalize the
+-- previous listen using the stream's cumulative playback position.
+local stream_track = nil
+local STREAM_SCROBBLE_THRESHOLD = 30
+
 -- Track identity tracked across events. cliamp events carry slightly
 -- different field shapes (properties vs functions, various casings), so we
 -- normalize them here and use this as the single source of truth.
@@ -364,6 +370,38 @@ local function queue_scrobble(track, played_secs)
     }
     queue_push(listen)
     return true
+end
+
+local function stream_elapsed(position)
+    if not stream_track then return 0 end
+    position = tonumber(position)
+    if position and position > stream_track.start_position then
+        return position - stream_track.start_position
+    end
+    -- A station change can reset the player position before track.change is
+    -- emitted. Wall time is a conservative fallback for that transition.
+    return math.max(0, os.time() - stream_track.started_at)
+end
+
+local function finish_stream_track(position)
+    if not stream_track or stream_track.scrobbled then return end
+    local played_secs = stream_elapsed(position)
+    if played_secs < STREAM_SCROBBLE_THRESHOLD then return end
+    if queue_scrobble(stream_track, played_secs) then
+        stream_track.scrobbled = true
+    end
+end
+
+local function start_stream_track(artist, title, album, position)
+    stream_track = {
+        artist = artist,
+        title = title,
+        album = album,
+        duration = 0,
+        start_position = tonumber(position) or 0,
+        started_at = os.time(),
+        scrobbled = false,
+    }
 end
 
 -- Record the now-playing intent (latest wins). No HTTP here.
@@ -822,6 +860,9 @@ p:on("app.start", function()
 end)
 
 p:on("track.change", function(track)
+    -- The new track may already have reset the player's position.
+    finish_stream_track(nil)
+    stream_track = nil
     has_scrobbled_current = false
     current_track_artist, current_track_title, current_track_album = normalize_track_meta(track)
 end)
@@ -830,14 +871,29 @@ p:on("playback.state", function(data)
     if not enabled() then return end
     if not token then return end
 
-    -- Use event data when it carries track info, otherwise our tracked state.
-    local ev_artist, ev_title = normalize_track_meta(data)
-    if ev_artist ~= "" then current_track_artist = ev_artist end
-    if ev_title ~= "" then current_track_title = ev_title end
-
-    local artist, title, album = get_current_meta()
     local duration = tonumber(get(data.duration) or get(cliamp.player.duration) or 0) or 0
     local position = tonumber(get(data.position) or get(cliamp.player.position) or 0) or 0
+    local live_stream = data.stream == true and duration <= 0
+
+    -- cliamp resolves ICY StreamTitle into artist/title on playback.state.
+    -- A changed pair marks a new broadcast song even though the playlist
+    -- track (the radio station) has not changed.
+    local ev_artist, ev_title, ev_album = normalize_track_meta(data)
+    if live_stream and ev_artist ~= "" and ev_title ~= "" then
+        local key = track_key(ev_artist, ev_title)
+        if not stream_track or stream_track.key ~= key then
+            finish_stream_track(position)
+            start_stream_track(ev_artist, ev_title, ev_album, position)
+            stream_track.key = key
+        end
+    end
+
+    -- Use event data when it carries track info, otherwise our tracked state.
+    if ev_artist ~= "" then current_track_artist = ev_artist end
+    if ev_title ~= "" then current_track_title = ev_title end
+    if ev_album ~= "" then current_track_album = ev_album end
+
+    local artist, title, album = get_current_meta()
 
     if data.status == "playing" then
         -- Now playing: buffer the intent; the background flush submits it.
@@ -845,10 +901,9 @@ p:on("playback.state", function(data)
             set_now_playing_intent(artist, title, album, duration)
         end
 
-        -- Fallback scrobble for sources where track.scrobble never fires:
-        -- scrobble once we're near the end (or past 30s for short clips).
-        -- Buffered like everything else — no HTTP here.
-        if not has_scrobbled_current then
+        -- Live streams are finalized when ICY metadata changes or playback
+        -- stops. Other sources retain the fallback for missing scrobble events.
+        if not live_stream and not has_scrobbled_current then
             local threshold = duration >= 30 and (duration - 1.5) or 30
             if position >= threshold then
                 if queue_scrobble(data, position) then
@@ -857,6 +912,8 @@ p:on("playback.state", function(data)
             end
         end
     elseif data.status == "stopped" then
+        finish_stream_track(position)
+        stream_track = nil
         -- Pausing keeps the "now playing" badge (the listen is still
         -- current); stopping clears it. Both are intents: no HTTP in hooks.
         set_clear_intent()
@@ -869,11 +926,16 @@ p:on("track.scrobble", function(track)
     if not enabled() then return end
     if not token then return end
 
+    local duration = tonumber(get(track.duration) or 0) or 0
+    if track.stream == true and duration <= 0 and stream_track then
+        -- The core event describes the station and uses cumulative playback
+        -- time. ICY song transitions are handled by playback.state instead.
+        return
+    end
     if has_scrobbled_current then return end
 
     local played_secs = tonumber(track.played_secs) or 0
     local threshold = 30
-    local duration = tonumber(get(track.duration) or 0) or 0
     if duration >= 30 then
         threshold = math.min(duration / 2, 240)
     end
@@ -886,6 +948,9 @@ p:on("track.scrobble", function(track)
 end)
 
 p:on("app.quit", function()
+    -- Persist an eligible final radio song for the next startup flush.
+    finish_stream_track(nil)
+    stream_track = nil
     if flush_timer then
         cliamp.timer.cancel(flush_timer)
     end

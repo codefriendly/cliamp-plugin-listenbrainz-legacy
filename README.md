@@ -123,9 +123,10 @@ cliamp plugins call listenbrainz test     # verify token by submitting a "now pl
   even a completely hung ListenBrainz can never abort a hook, stall
   playback, or lose a scrobble.
 - **Scrobbling.** cliamp fires a `track.scrobble` event once a track is ≥ 50 %
-  played or ≥ 4 minutes in — exactly ListenBrainz's listen criteria. The
-  plugin queues a `single` listen with `listened_at` set to when the track
-  actually started.
+  played or ≥ 4 minutes in — exactly ListenBrainz's listen criteria. For live
+  radio, the plugin treats each ICY artist/title change as a separate song and
+  scrobbles it after at least 30 seconds. Each `single` listen is timestamped
+  with when that track actually started.
 - **Now playing.** On play, the plugin queues a `playing_now` listen so your
   profile shows what you're listening to, and clears it when playback stops.
   Pausing keeps the badge (the listen is still current). It requests
@@ -156,7 +157,7 @@ cliamp plugins call listenbrainz test     # verify token by submitting a "now pl
 ## Development
 
 ```bash
-lua5.1 test/harness.lua   # runs the logic test suite (71 checks, no network)
+lua5.1 test/harness.lua   # runs the logic test suite (85 checks, no network)
 ```
 
 The harness stubs the cliamp API, records every HTTP call the plugin makes,
