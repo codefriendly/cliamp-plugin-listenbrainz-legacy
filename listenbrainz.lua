@@ -405,26 +405,43 @@ local function start_stream_track(artist, title, album, position)
 end
 
 -- Record the now-playing intent (latest wins). No HTTP here.
+local request_flush  -- assigned below once the worker is defined
+local now_playing_intent_id = 0
+
 local function set_now_playing_intent(artist, title, album, duration_secs)
     if not enabled() then return end
     if not token then return end
     if not artist or not title or artist == "" or title == "" then return end
     local key = track_key(artist, title)
-    if key == (cliamp.store.get("last_now_playing_key") or "") then return end
+    local clear_pending = cliamp.store.get("pending_clear_now_playing")
+    if clear_pending then
+        -- Playback resumed or advanced before the queued clear ran.
+        cliamp.store.delete("pending_clear_now_playing")
+    elseif key == (cliamp.store.get("last_now_playing_key") or "") then
+        return
+    end
+    local pending = cliamp.store.get("pending_now_playing")
+    if pending and pending.key == key then return end
+    now_playing_intent_id = now_playing_intent_id + 1
     cliamp.store.set("pending_now_playing", {
+        id = now_playing_intent_id,
         key = key,
         artist = artist,
         title = title,
         album = album,
         duration = duration_secs,
     })
+    request_flush(0.1)
 end
 
 -- Queue a "clear now playing" for the background flush. No HTTP here.
 local function set_clear_intent()
     if not enabled() then return end
     if not token then return end
+    -- Do not submit a stale pending track immediately after clearing it.
+    cliamp.store.delete("pending_now_playing")
     cliamp.store.set("pending_clear_now_playing", true)
+    request_flush(0.1)
 end
 
 -- Send one batch of queued scrobbles (async). on_done() fires when the
@@ -539,7 +556,10 @@ local function flush_now_playing(on_done)
                     })
                 end
                 cliamp.store.set("last_now_playing_key", pending.key)
-                cliamp.store.delete("pending_now_playing")
+                local latest = cliamp.store.get("pending_now_playing")
+                if latest and latest.id == pending.id then
+                    cliamp.store.delete("pending_now_playing")
+                end
             else
                 set_backoff()
                 cliamp.log.debug("playing_now submission failed: status=" .. s)
@@ -579,6 +599,7 @@ end
 -- flush is scheduled FIRST so the chain always survives.
 local flush_timer = nil
 local flushing = false
+local flush_requested = false
 local flush  -- forward declaration; flush() schedules the next run
 
 local function schedule_flush(delay)
@@ -586,6 +607,14 @@ local function schedule_flush(delay)
         cliamp.timer.cancel(flush_timer)
     end
     flush_timer = cliamp.timer.after(delay or 60.0, flush)
+end
+
+request_flush = function(delay)
+    if flushing then
+        flush_requested = true
+        return
+    end
+    schedule_flush(delay)
 end
 
 flush = function()
@@ -598,8 +627,7 @@ flush = function()
         return
     end
     if flushing then
-        -- Previous cycle still in flight; skip this tick.
-        schedule_flush(60.0)
+        flush_requested = true
         return
     end
     -- Always keep the chain alive.
@@ -608,6 +636,10 @@ flush = function()
     flushing = true
     local function done()
         flushing = false
+        if flush_requested then
+            flush_requested = false
+            schedule_flush(0.1)
+        end
     end
     flush_scrobbles(function()
         flush_now_playing(done)

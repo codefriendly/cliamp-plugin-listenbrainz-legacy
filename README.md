@@ -127,9 +127,10 @@ cliamp plugins call listenbrainz test     # verify token by submitting a "now pl
   radio, the plugin treats each ICY artist/title change as a separate song and
   scrobbles it after at least 30 seconds. Each `single` listen is timestamped
   with when that track actually started.
-- **Now playing.** On play, the plugin queues a `playing_now` listen so your
-  profile shows what you're listening to, and clears it when playback stops.
-  Pausing keeps the badge (the listen is still current). It requests
+- **Now playing.** On play, the plugin queues a `playing_now` listen and
+  requests an immediate background flush so your profile updates promptly.
+  It clears the badge when playback stops; pausing keeps it because the listen
+  is still current. The submission requests
   `return_msid=true`, which also gives us the `recording_msid` used for love
   feedback and pinning.
 - **Love / pin.** Uses the cached `recording_msid` from the now-playing
@@ -157,7 +158,7 @@ cliamp plugins call listenbrainz test     # verify token by submitting a "now pl
 ## Development
 
 ```bash
-lua5.1 test/harness.lua   # runs the logic test suite (85 checks, no network)
+lua5.1 test/harness.lua   # runs the logic test suite (98 checks, no network)
 ```
 
 The harness stubs the cliamp API, records every HTTP call the plugin makes,

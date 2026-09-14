@@ -81,7 +81,11 @@ local cliamp = {
         clear = function() store_data = {} end,
     },
     timer = {
-        after = function(secs, fn) table.insert(timers.after, fn) return 0 end,
+        after = function(secs, fn)
+            timers.last_delay = secs
+            table.insert(timers.after, fn)
+            return 0
+        end,
         every = function(secs, fn)
             timers.next_id = timers.next_id + 1
             table.insert(timers.every, fn)
@@ -308,6 +312,7 @@ local function reset(responder)
     store_data = {}
     json_bodies = {}
     timers.after = {}
+    timers.last_delay = nil
     http_responder = responder
     state.artist = ""; state.title = ""; state.album = ""
     state.duration = 0; state.position = 0
@@ -350,6 +355,7 @@ end)
 fire("app.start")
 play_track("Blur", "Song 2", "Blur", 201)
 expect_http_count(0, "play event only buffers the intent")
+check(timers.last_delay == 0.1, "now playing requests an immediate flush")
 run_flush()
 complete_exec()
 expect_http_count(1, "flush submits playing_now via curl")
@@ -389,6 +395,78 @@ fire("playback.state", { status = "stopped", position = 33 })
 run_flush()
 drain_execs()
 expect_http_count(2, "repeated stop events flush nothing")
+
+print("== now playing changes during an in-flight request ==")
+load_plugin()
+reset(function(method, url, opts)
+    if url:find("return_msid=true", 1, true) then return msid_response() end
+    return ok_response()
+end)
+fire("app.start")
+play_track("First", "Song", "", 180)
+run_flush()  -- starts First asynchronously
+fire("track.change", { artist = "Second", title = "Song", duration = 180 })
+fire("playback.state", { status = "playing", artist = "Second", title = "Song",
+                          duration = 180, position = 1 })
+complete_exec()  -- First completes after Second became pending
+check(store_data.pending_now_playing ~= nil
+    and store_data.pending_now_playing.key == "Second|Song",
+    "older completion preserves newer now-playing intent")
+run_flush()
+complete_exec()
+check(store_data.last_now_playing_key == "Second|Song", "newer now-playing intent is submitted")
+expect_http_count(2, "both now-playing updates submitted")
+
+print("== same track resumes while now playing is in flight ==")
+load_plugin()
+reset(function(method, url, opts)
+    if url:find("return_msid=true", 1, true) then return msid_response() end
+    return ok_response()
+end)
+fire("app.start")
+play_track("Same", "Song", "", 180)
+run_flush()  -- starts the first Same submission
+fire("playback.state", { status = "stopped", artist = "Same", title = "Song",
+                          duration = 180, position = 2 })
+play_track("Same", "Song", "", 180)
+complete_exec()
+check(store_data.pending_clear_now_playing == nil, "resume cancels queued clear")
+check(store_data.pending_now_playing ~= nil, "older same-key completion preserves newer intent")
+run_flush()
+drain_execs()
+expect_http_count(1, "successful in-flight submit satisfies resumed same track")
+check(store_data.pending_now_playing == nil, "redundant resumed intent is consumed")
+
+print("== new track cancels a queued clear ==")
+load_plugin()
+reset(function(method, url, opts)
+    if url:find("return_msid=true", 1, true) then return msid_response() end
+    return ok_response()
+end)
+fire("app.start")
+play_track("First", "Song", "", 180)
+run_flush()
+complete_exec()
+fire("playback.state", { status = "stopped", artist = "First", title = "Song",
+                          duration = 180, position = 2 })
+play_track("Second", "Song", "", 180)
+check(store_data.pending_clear_now_playing == nil, "new track cancels queued clear")
+run_flush()
+complete_exec()
+expect_http_count(2, "new track submits without a stale clear request")
+check(not http_calls[2].url:find("playing%-now/delete"), "second request is now playing, not clear")
+
+print("== stop drops an unsent now playing intent ==")
+load_plugin()
+reset(function() return ok_response() end)
+fire("app.start")
+play_track("Stopped", "Before Flush", "", 180)
+fire("playback.state", { status = "stopped", artist = "Stopped", title = "Before Flush",
+                          duration = 180, position = 2 })
+run_flush()
+drain_execs()
+expect_http_count(0, "stopped track is not submitted as now playing")
+check(store_data.pending_now_playing == nil, "stop removes pending now-playing intent")
 
 print("== buffered scrobble ==")
 reset(function(method, url, opts)
