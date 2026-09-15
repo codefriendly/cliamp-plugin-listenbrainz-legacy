@@ -432,6 +432,22 @@ fire("track.scrobble", { artist = "Blur", title = "Song 2", album = "Blur",
                          duration = 201, played_secs = 200 })
 check(#(store_data.pending or {}) == 0, "no double scrobble for same track")
 
+print("== buffered scrobble batch uses import ==")
+reset(function() return ok_response() end)
+store_data.pending = {
+    { listened_at = 1, track_metadata = { artist_name = "A", track_name = "One" } },
+    { listened_at = 2, track_metadata = { artist_name = "B", track_name = "Two" } },
+}
+fire("app.start")
+run_flush()
+complete_exec()
+complete_exec()  -- submit, then stats fetch
+expect_http_count(2, "batch flush submits scrobbles + fetches stats")
+submit = http_calls[1]
+check(submit.opts.json.listen_type == "import", "batch listen_type == import")
+check(#submit.opts.json.payload == 2, "batch includes all queued listens")
+check(#(store_data.pending or {}) == 0, "batch queue drained after flush")
+
 print("== failure keeps queue and backs off ==")
 reset(function()
     return nil, 429
