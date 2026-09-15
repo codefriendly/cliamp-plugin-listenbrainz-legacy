@@ -478,7 +478,9 @@ local function flush_scrobbles(on_done)
     end
 
     http_post_async("/submit-listens", {
-        listen_type = "single",
+        -- ListenBrainz permits exactly one payload item for "single";
+        -- use "import" when flushing a buffered batch.
+        listen_type = n == 1 and "single" or "import",
         payload = batch,
     }, function(body, status)
         local s = tostring(status)
