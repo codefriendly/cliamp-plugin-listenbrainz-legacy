@@ -277,6 +277,13 @@ local function decode(body)
     return nil
 end
 
+-- Keep API errors useful but bounded and single-line in plugins.log.
+local function error_body(body)
+    local text = trim(body):gsub("[%c]+", " ")
+    if #text > 500 then text = text:sub(1, 500) .. "..." end
+    return text ~= "" and (" body=" .. text) or ""
+end
+
 -----------------------------------------------------------------------------
 -- Track metadata for ListenBrainz
 -----------------------------------------------------------------------------
@@ -519,7 +526,7 @@ local function flush_scrobbles(on_done)
             on_done()
         else
             set_backoff()
-            cliamp.log.warn("ListenBrainz submit failed: status=" .. s)
+            cliamp.log.warn("ListenBrainz submit failed: status=" .. s .. error_body(body))
             on_done()
         end
     end)
@@ -564,7 +571,7 @@ local function flush_now_playing(on_done)
                 end
             else
                 set_backoff()
-                cliamp.log.debug("playing_now submission failed: status=" .. s)
+                cliamp.log.debug("playing_now submission failed: status=" .. s .. error_body(body))
             end
             on_done()
         end)
