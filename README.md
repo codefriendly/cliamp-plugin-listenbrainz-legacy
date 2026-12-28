@@ -1,4 +1,10 @@
-# cliamp-listenbrainz
+# cliamp-listenbrainz (legacy)
+
+> **Deprecated.** This is the original Lua plugin, which only works with
+> cliamp 2.x. cliamp 3 ignores Lua plugins. A WebAssembly replacement for
+> cliamp 3 is at
+> [codefriendly/cliamp-plugin-listenbrainz](https://github.com/codefriendly/cliamp-plugin-listenbrainz).
+> This repository is kept for history only.
 
 A [cliamp](https://github.com/bjarneo/cliamp) plugin that scrobbles everything
 you play to [ListenBrainz](https://listenbrainz.org) — the free, open-source
